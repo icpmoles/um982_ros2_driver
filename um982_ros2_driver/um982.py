@@ -66,6 +66,52 @@ def PVTSLN_solver(msg:str):
     return fix
 
 
+def _float_or_none(s):
+    try:
+        return float(s)
+    except (TypeError, ValueError):
+        return None
+
+
+def _int_or_none(s):
+    try:
+        return int(s)
+    except (TypeError, ValueError):
+        return None
+
+
+# time status keywords of the Unicore ASCII header: GPS week and seconds follow them
+_TIME_STATUS = {'UNKNOWN', 'APPROXIMATE', 'COARSEADJUSTING', 'COARSE', 'COARSESTEERING',
+                'FREEWHEELING', 'FINEADJUSTING', 'FINE', 'FINEBACKUPSTEERING', 'FINESTEERING',
+                'SATTIME'}
+
+
+def PVTSLN_status_solver(msg:str):
+    """Solution status fields of #PVTSLNA that PVTSLN_solver doesn't return.
+
+    Body fields (after ';'), per the Unicore PVTSLN reference: 1 bestpos_type, 8 bestpos_diffage,
+    9 psrpos_type, 14 bestpos_svs, 15 bestpos_solnsvs, 21 heading_type. Missing / unparsable -> None.
+    """
+    header, body = msg[1:msg.find('*')].split(';', 1)
+    header, body = header.split(','), body.split(',')
+    field = lambda n: body[n - 1] if len(body) >= n else None  # noqa: E731 (1-based as in the manual)
+    gps_week, gps_tow = None, None
+    for i, h in enumerate(header):
+        if h in _TIME_STATUS and i + 2 < len(header):
+            gps_week, gps_tow = _int_or_none(header[i + 1]), _float_or_none(header[i + 2])
+            break
+    return {
+        'pos_type': field(1),
+        'diff_age': _float_or_none(field(8)),
+        'psrpos_type': field(9),
+        'svs': _int_or_none(field(14)),
+        'soln_svs': _int_or_none(field(15)),
+        'heading_type': field(21),
+        'gps_week': gps_week,
+        'gps_tow': gps_tow,
+    }
+
+
 def GNHPR_solver(msg:str):
     parts = msg_seperate(msg)
     heading = float(parts[3-1])
@@ -140,6 +186,8 @@ class UM982Serial(threading.Thread):
         self.orientation    = None   # Heading angle and quality indicator
         self.vel            = None   # Velocity
         self.utmpos         = None
+        self.rtk            = None   # Solution status of the last PVTSLN (PVTSLN_status_solver)
+        self.rtk_seq        = 0      # Incremented on every new PVTSLN, to publish each one once
         # Read initial data
         for i in range(10):
             self.read_frame()
@@ -160,6 +208,11 @@ class UM982Serial(threading.Thread):
         frame = self.ser.readline().decode('utf-8')
         if frame.startswith("#PVTSLNA") and nmea_expend_crc(frame):
             self.fix = PVTSLN_solver(frame)
+            try:
+                self.rtk = PVTSLN_status_solver(frame)
+                self.rtk_seq += 1
+            except ValueError:  # no ';' between header and body
+                pass
         elif frame.startswith("$GNHPR") and nmea_crc(frame):
             self.orientation = GNHPR_solver(frame)
         elif frame.startswith("#BESTNAVA") and nmea_expend_crc(frame):

@@ -78,6 +78,10 @@ The node supports the following parameters:
 
 - `/gps/fix` (sensor_msgs/NavSatFix): GPS position data
 - `/gps/utmpos` (nav_msgs/Odometry): UTM position and velocity data
+- `/gps/rtk_status` (diagnostic_msgs/DiagnosticStatus): solution status, one message per `PVTSLN` frame
+  - level: OK with RTK fixed, WARN with RTK float / DGPS, ERROR with single point / no solution
+  - values: `pos_type` / `pos_class` (rtk_fixed, rtk_float, dgps, single, none), `pos_std_m` (max of the lat / lon std), `diff_age_s` (age of the base station corrections), `psrpos_type`, `svs` / `soln_svs` (tracked / used satellites), `heading_quality` / `heading_class` (`$GNHPR` quality: the dual-antenna heading, doesn't need the base station), `heading_type`, `gps_week` / `gps_tow_s` (GPS time of the solution)
+  - note: `/gps/fix` status is filled from the `$GNHPR` heading quality, not from the position solution
 
 ## License
 

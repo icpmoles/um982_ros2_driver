@@ -5,9 +5,31 @@ import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import NavSatFix, NavSatStatus
 from nav_msgs.msg import Odometry
+from diagnostic_msgs.msg import DiagnosticStatus, KeyValue
 from tf_transformations import quaternion_from_euler, euler_from_quaternion
 
 from .um982 import UM982Serial
+
+# PVTSLN bestpos_type -> (class, level of gps/rtk_status)
+RTK_FIXED_TYPES = {'NARROW_INT', 'WIDE_INT', 'L1_INT', 'INS_RTKFIXED', 'FIXEDPOS'}
+RTK_FLOAT_TYPES = {'NARROW_FLOAT', 'WIDE_FLOAT', 'L1_FLOAT', 'IONOFREE_FLOAT', 'INS_RTKFLOAT'}
+DGPS_TYPES = {'PSRDIFF', 'SBAS', 'INS_PSRDIFF', 'INS_SBAS'}
+
+# $GNHPR quality indicator
+HEADING_QUALITY = {0: 'invalid', 1: 'single', 2: 'dgps', 4: 'rtk_fixed', 5: 'rtk_float', 6: 'dead_reckoning'}
+
+
+def classify_position(pos_type):
+    """bestpos_type -> (rtk_fixed | rtk_float | dgps | single | none, DiagnosticStatus level)."""
+    if pos_type in RTK_FIXED_TYPES:
+        return 'rtk_fixed', DiagnosticStatus.OK
+    if pos_type in RTK_FLOAT_TYPES:
+        return 'rtk_float', DiagnosticStatus.WARN
+    if pos_type in DGPS_TYPES:
+        return 'dgps', DiagnosticStatus.WARN
+    if pos_type in (None, '', 'NONE'):
+        return 'none', DiagnosticStatus.ERROR
+    return 'single', DiagnosticStatus.ERROR
 
 
 class UM982DriverNode(Node):
@@ -55,6 +77,11 @@ class UM982DriverNode(Node):
         # Step 4: ROS related setup
         self.fix_pub = self.create_publisher(NavSatFix, 'gps/fix', 10)
         self.utm_pub = self.create_publisher(Odometry, 'gps/utmpos', 10)
+        # one message per PVTSLN frame (not repeated by the timer): solution type, differential age
+        # (link to the base station), satellites, heading quality, GPS time
+        self.rtk_pub = self.create_publisher(DiagnosticStatus, 'gps/rtk_status', 10)
+        self.port = port
+        self.last_rtk_seq = 0
         self.pub_timer = self.create_timer(1.0/publish_rate, self.pub_task)
         
         self._ros_log_info('UM982 driver node initialized')
@@ -127,8 +154,42 @@ class UM982DriverNode(Node):
             odom_msg.twist.covariance[7] = float(vel_north_std)**2
             odom_msg.twist.covariance[14] = float(vel_ver_std)**2
             self.utm_pub.publish(odom_msg)
+
+            # Step 3: Publish the solution status, once per new PVTSLN frame
+            rtk, rtk_seq = self.um982serial.rtk, self.um982serial.rtk_seq
+            if rtk is not None and rtk_seq != self.last_rtk_seq:
+                self.last_rtk_seq = rtk_seq
+                self.rtk_pub.publish(self.rtk_status_msg(
+                    rtk, max(bestpos_latstd, bestpos_lonstd), quality))
         except Exception as e:
             self._ros_log_error(f'Error in publishing task: {str(e)}')
+
+    def rtk_status_msg(self, rtk, pos_std, heading_quality):
+        pos_class, level = classify_position(rtk['pos_type'])
+        diff_age = rtk['diff_age']
+        msg = DiagnosticStatus()
+        msg.level = level
+        msg.name = 'um982 rtk'
+        msg.hardware_id = self.port
+        age = f'{diff_age:.1f} s' if diff_age is not None else 'n/a'
+        msg.message = f'{rtk["pos_type"]} ({pos_class}), diff age {age}, std {pos_std:.3f} m'
+        fmt = lambda v: '' if v is None else str(v)  # noqa: E731
+        values = {
+            'pos_type': rtk['pos_type'],
+            'pos_class': pos_class,
+            'pos_std_m': f'{pos_std:.4f}',
+            'diff_age_s': fmt(diff_age),
+            'psrpos_type': rtk['psrpos_type'],
+            'svs': fmt(rtk['svs']),
+            'soln_svs': fmt(rtk['soln_svs']),
+            'heading_quality': str(heading_quality),
+            'heading_class': HEADING_QUALITY.get(heading_quality, 'unknown'),
+            'heading_type': rtk['heading_type'],
+            'gps_week': fmt(rtk['gps_week']),
+            'gps_tow_s': fmt(rtk['gps_tow']),
+        }
+        msg.values = [KeyValue(key=k, value=fmt(v)) for k, v in values.items()]
+        return msg
 
     def stop(self):
         self._ros_log_info('Shutting down UM982 driver node')
